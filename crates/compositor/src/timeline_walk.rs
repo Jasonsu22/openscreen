@@ -19,6 +19,7 @@ use crate::cursor::CursorTrack;
 use crate::d3d::Gpu;
 use crate::ffi::AVFrame;
 use crate::frame_geometry::webcam_is_real;
+use crate::live::cursor_key;
 use crate::pipeline::{ClipSource, Decoder};
 use crate::regions::{speed_segments_for_window, SpeedSegment};
 use crate::scene::Scene;
@@ -72,6 +73,25 @@ pub(crate) fn frame_step(next: NextFrameTime, offset_sec: f64, target_sec: f64) 
         // (« la dernière frame dont le pts est ≤ t »).
         NextFrameTime::At(t) if t + offset_sec > target_sec => FrameStep::Hold,
         NextFrameTime::At(_) => FrameStep::Commit,
+    }
+}
+
+/// Durée disponible d'une source vidéo : le plus long de la durée annoncée par le flux et de
+/// celle du conteneur (`container_us`, en µs, négatif si inconnue).
+///
+/// Une capture d'écran statique (ScreenCaptureKit ne livre rien tant que l'écran ne change
+/// pas) ne contient parfois qu'UNE frame : `duration=0.067` pour un fichier de 87 s dont la
+/// piste audio, elle, couvre tout. Borner le clip à la durée du flux le raccourcissait à une
+/// frame, voire l'écartait sans bruit s'il commençait après. La sémantique de hold de
+/// `advance_decoder_to` tient déjà la dernière frame jusqu'au bout de la fenêtre ; la borne
+/// doit donc être celle du conteneur, qui couvre aussi l'audio.
+pub(crate) fn cover_container_duration(stream_sec: Option<f64>, container_us: i64) -> Option<f64> {
+    let container_sec = (container_us > 0)
+        .then(|| container_us as f64 / 1_000_000.0)
+        .filter(|s| s.is_finite() && *s > 0.0);
+    match (stream_sec, container_sec) {
+        (Some(stream), Some(container)) => Some(stream.max(container)),
+        (stream, container) => stream.or(container),
     }
 }
 
@@ -246,6 +266,22 @@ unsafe fn catch_up(dec: &mut Decoder, target: f64, clip_start: f64) -> Result<()
     if target - dec.cur_time_sec() <= CATCH_UP_DECODE_SEC {
         return Ok(());
     }
+    // Far behind in time, but nothing to catch up: the source has no frame until after `target`
+    // (a still screen), so the held frame is already the one a walk without skips shows. A seek
+    // would round forward onto that future update.
+    match dec.peek_next_time_sec()? {
+        NextFrameTime::At(next) if next > target => return Ok(()),
+        NextFrameTime::Eof => return Ok(()),
+        // Due: adopt it now. A seek clears the lookahead, and one that reuses the current
+        // frame (`seek_to`'s same-frame path) would then skip this update for good.
+        NextFrameTime::At(_) => {
+            dec.commit_peek()?;
+            if target - dec.cur_time_sec() <= CATCH_UP_DECODE_SEC {
+                return Ok(());
+            }
+        }
+        NextFrameTime::Unknown => {}
+    }
     let mut back = CATCH_UP_DECODE_SEC;
     loop {
         let from = (target - back).max(clip_start);
@@ -258,28 +294,92 @@ unsafe fn catch_up(dec: &mut Decoder, target: f64, clip_start: f64) -> Result<()
 }
 
 /// Normal recordings can have audio up to roughly half a second longer than
-/// video. Hold the last frame only in that margin: an unbounded fallback would
-/// hide a genuinely truncated camera recording.
+/// video. Hold the last frame of a camera only in that margin: an unbounded
+/// fallback would hide a genuinely truncated camera recording. A screen whose
+/// container covers the clip start is held without bound (see `walk_timeline`).
 const CLIP_START_TAIL_TOLERANCE_SEC: f64 = 0.5;
 
-/// Seek a clip start within the normal tail margin. A future frame across an
-/// interior gap is invalid, but a request before the first frame of an offset
-/// stream retains the existing first-frame hold.
-unsafe fn seek_clip_start(decoder: &mut Decoder, target: f64) -> Result<bool> {
+/// Whether the frame a clip-start seek landed on (`current`) can stand in at
+/// `target`, or `None` when only the first frame can tell. `hold_tail_sec` is how
+/// far past the last frame the hold may reach.
+fn accepts_clip_start(current: f64, target: f64, hold_tail_sec: f64) -> Option<bool> {
+    if current <= target && target - current <= hold_tail_sec + 1e-6 {
+        return Some(true);
+    }
+    if (target - current).abs() <= CLIP_START_TAIL_TOLERANCE_SEC + 1e-6 {
+        return Some(true);
+    }
+    if current <= target {
+        return Some(false);
+    }
+    None
+}
+
+/// How far before a clip start the next look-behind reaches, or `None` once the
+/// previous window already reached `hold_tail_sec` or the stream start. The
+/// first window is the tail margin; each later one doubles, so a screen held
+/// without bound finds its last update in a few seeks even when the screen
+/// stayed still for minutes.
+fn next_look_behind(back: f64, from: f64, hold_tail_sec: f64) -> Option<f64> {
+    if from <= 0.0 || back >= hold_tail_sec {
+        return None;
+    }
+    Some((back * 2.0).min(hold_tail_sec))
+}
+
+/// Whether a seek to `from` lands on a frame at or before `target`.
+unsafe fn lands_by(decoder: &mut Decoder, from: f64, target: f64) -> Result<bool> {
+    let frame = decoder.seek_to(from)?;
+    Ok(!frame.is_null() && decoder.cur_time_sec() <= target)
+}
+
+/// Seek a clip start. `seek_to` rounds forward, so a cut inside a stretch where
+/// the source delivered nothing lands on the NEXT update. ScreenCaptureKit
+/// writes no frame at all while the screen does not change, so on macOS that
+/// stretch can last minutes. Look behind for the last frame before the cut and
+/// hold it, as playback and the rest of the walk do (`advance_decoder_to`),
+/// without showing the future update early. The look-behind reaches as far as
+/// `hold_tail_sec`: without bound for a screen whose container covers the clip
+/// start, within the tail margin for a camera, where a larger hole is a missing
+/// recording. A stream that only starts after the cut keeps the first-frame hold.
+unsafe fn seek_clip_start(decoder: &mut Decoder, target: f64, hold_tail_sec: f64) -> Result<bool> {
     let frame = decoder.seek_to_or_last(target)?;
     if frame.is_null() {
         return Ok(false);
     }
-    let current = decoder.cur_time_sec();
-    if (target - current).abs() <= CLIP_START_TAIL_TOLERANCE_SEC + 1e-6 {
-        return Ok(true);
+    if let Some(accepted) = accepts_clip_start(decoder.cur_time_sec(), target, hold_tail_sec) {
+        return Ok(accepted);
     }
-    if current <= target {
-        return Ok(false);
+    // `hi`: a seek there lands past the cut. `lo`: a seek there lands at or before it.
+    let mut hi = target;
+    let mut back = CLIP_START_TAIL_TOLERANCE_SEC;
+    loop {
+        let from = (target - back).max(0.0);
+        if lands_by(decoder, from, target)? {
+            // The last update before the cut is in [from, hi). Narrow that window to the
+            // tail margin before decoding forward: on a long recording it can start minutes
+            // before a still stretch, and decoding all of that would stall the export.
+            let mut lo = from;
+            while hi - lo > CLIP_START_TAIL_TOLERANCE_SEC {
+                let mid = (lo + hi) / 2.0;
+                if lands_by(decoder, mid, target)? {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            decoder.seek_to(lo)?;
+            return advance_decoder_to(decoder, target, 0.0);
+        }
+        hi = from;
+        match next_look_behind(back, from, hold_tail_sec) {
+            Some(wider) => back = wider,
+            None => break,
+        }
     }
-    // Only a distant future result needs this extra seek. Distinguish a late
-    // stream origin from a missing interior interval using the actual first
-    // frame, without changing decoder timestamps or the normal seek path.
+    // Nothing before the cut within reach. Distinguish a late stream origin from
+    // a missing interior interval using the actual first frame, without changing
+    // decoder timestamps or the normal seek path.
     let first = decoder.seek_to(0.0)?;
     Ok(!first.is_null() && decoder.cur_time_sec() > target)
 }
@@ -393,11 +493,12 @@ unsafe fn walk_timeline(
                 clip_index + 1,
             );
         }
+        // Only the screen bounds the clip. A camera that ends first holds its last frame
+        // (`advance_decoder_to`), as the preview does: the recorder stamps the camera with the
+        // HUD's wall-clock length, a few hundred ms short of the native screen file, and
+        // clamping to it cut that tail off every recorded take and shifted every later clip.
         let mut source_end_sec = clip.source_end_sec;
         if let Some(duration) = screen_available_duration {
-            source_end_sec = source_end_sec.min(duration);
-        }
-        if let Some(duration) = webcam_available_screen_end {
             source_end_sec = source_end_sec.min(duration);
         }
         if source_end_sec + 1e-6 < clip.source_end_sec {
@@ -428,13 +529,22 @@ unsafe fn walk_timeline(
             programme_sec,
             out_fps as f64,
         );
+        // A turned clip is planned in what the viewer sees: its cursor track is the mirrored one.
+        let turned = clip_scene.as_ref().is_some_and(|s| s.screen_turned());
         if clip_scene.is_some() {
             comp.set_scene(clip_scene);
         }
 
         // un seul seek keyframe, puis chaque décodeur avance selon son propre pts jusqu'aux
         // temps source demandés par les spans de vitesse.
-        if !seek_clip_start(sdec, clip.source_start_sec)
+        // La fin du clip est déjà bornée par la durée disponible : si le conteneur couvre le
+        // début du clip, la dernière frame du flux écran peut être tenue jusque-là.
+        let screen_hold_tail = if screen_available_duration.is_some_and(|d| d > clip.source_start_sec) {
+            f64::INFINITY
+        } else {
+            CLIP_START_TAIL_TOLERANCE_SEC
+        };
+        if !seek_clip_start(sdec, clip.source_start_sec, screen_hold_tail)
             .with_context(|| format!("Cannot export clip {}: could not read the screen video.", clip_index + 1))?
         {
             bail!("Cannot export clip {}: the screen video has no readable frame at the clip's start.", clip_index + 1);
@@ -449,23 +559,27 @@ unsafe fn walk_timeline(
         } else {
             format!("Cannot export clip {}: the screen video has no readable frame at the clip's start.", clip_index + 1)
         };
-        if !seek_clip_start(wdec, webcam_start).with_context(|| webcam_error.clone())? {
+        let webcam_hold_tail = if has_camera { CLIP_START_TAIL_TOLERANCE_SEC } else { screen_hold_tail };
+        if !seek_clip_start(wdec, webcam_start, webcam_hold_tail).with_context(|| webcam_error.clone())? {
             bail!(webcam_error);
         }
 
         if cursor_enabled {
-            if !cursor_tracks.contains_key(&clip.screen) {
+            // Keyed by file AND turn: the same file turned is another track.
+            let key = cursor_key(&clip.screen, turned);
+            if !cursor_tracks.contains_key(&key) {
                 let path = format!("{}.cursor.json", clip.screen);
                 if let Ok(raw) = CursorTrack::load(&path, 0.0, 24.0 * 3600.0) {
-                    cursor_tracks.insert(clip.screen.clone(), raw.smoothed(cursor_smoothing));
+                    let raw = if turned { raw.turned() } else { raw };
+                    cursor_tracks.insert(key.clone(), raw.smoothed(cursor_smoothing));
                 }
                 // absente/illisible → pas d'entrée : ce clip s'exporte sans curseur (visible,
                 // pas masqué en un curseur fantôme d'un autre clip).
             }
-            if cursor_active_path.as_deref() != Some(clip.screen.as_str()) {
-                if let Some(track) = cursor_tracks.get(&clip.screen) {
+            if cursor_active_path.as_deref() != Some(key.as_str()) {
+                if let Some(track) = cursor_tracks.get(&key) {
                     comp.set_cursor(track.clone());
-                    cursor_active_path = Some(clip.screen.clone());
+                    cursor_active_path = Some(key);
                 } else {
                     comp.clear_cursor();
                     comp.set_cursor_time(None);
@@ -554,7 +668,78 @@ unsafe fn walk_timeline(
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_step, FrameStep, NextFrameTime, RenderedFrame};
+    use super::{
+        accepts_clip_start, cover_container_duration, frame_step, next_look_behind, FrameStep,
+        NextFrameTime, RenderedFrame, CLIP_START_TAIL_TOLERANCE_SEC,
+    };
+
+    /// A screen still for ten minutes before a cut at 20 min: the look-behind widens until it
+    /// reaches the last update, in a handful of seeks, and stops at the stream start.
+    #[test]
+    fn an_unbounded_look_behind_widens_to_the_stream_start() {
+        let target = 1_200.0;
+        let mut back = CLIP_START_TAIL_TOLERANCE_SEC;
+        let mut seeks = 1;
+        while target - back > 600.0 {
+            back = next_look_behind(back, target - back, f64::INFINITY).expect("keeps widening");
+            seeks += 1;
+        }
+        assert!(seeks <= 12, "{seeks} seeks");
+        assert_eq!(next_look_behind(2_048.0, 0.0, f64::INFINITY), None);
+    }
+
+    /// A camera keeps the single tail-margin look-behind: a larger hole is a missing recording.
+    #[test]
+    fn a_bounded_look_behind_stops_at_the_tail_margin() {
+        assert_eq!(
+            next_look_behind(CLIP_START_TAIL_TOLERANCE_SEC, 9.5, CLIP_START_TAIL_TOLERANCE_SEC),
+            None
+        );
+        assert_eq!(next_look_behind(0.5, 9.5, 1.5), Some(1.0));
+        assert_eq!(next_look_behind(1.0, 9.0, 1.5), Some(1.5));
+        assert_eq!(next_look_behind(1.5, 8.5, 1.5), None);
+    }
+
+    /// Le fichier signalé, clip 5–15 s : la seule frame est à 0 s, le conteneur couvre le clip.
+    /// Elle doit être tenue, pas refusée comme une queue de flux tronquée.
+    #[test]
+    fn a_clip_after_the_only_frame_holds_it_when_the_container_covers_it() {
+        assert_eq!(accepts_clip_start(0.0, 5.0, f64::INFINITY), Some(true));
+    }
+
+    /// Sans conteneur pour la couvrir (webcam, durée inconnue), la queue reste bornée.
+    #[test]
+    fn a_bounded_hold_still_refuses_a_distant_last_frame() {
+        assert_eq!(accepts_clip_start(0.0, 5.0, CLIP_START_TAIL_TOLERANCE_SEC), Some(false));
+        assert_eq!(accepts_clip_start(9.8, 10.2, CLIP_START_TAIL_TOLERANCE_SEC), Some(true));
+    }
+
+    /// Une frame FUTURE lointaine (trou intérieur ou origine tardive) ne profite pas du hold
+    /// illimité : c'est la première frame qui tranche.
+    #[test]
+    fn an_unbounded_hold_does_not_accept_a_distant_future_frame() {
+        assert_eq!(accepts_clip_start(20.0, 15.0, f64::INFINITY), None);
+    }
+
+    /// Le fichier signalé : une frame (0,067 s) de vidéo, 87,38 s de conteneur. Le clip ne doit
+    /// être ni raccourci à une frame ni écarté.
+    #[test]
+    fn a_one_frame_video_stream_is_covered_by_the_container() {
+        assert_eq!(cover_container_duration(Some(40.0 / 600.0), 87_380_000), Some(87.38));
+    }
+
+    #[test]
+    fn a_normal_file_keeps_its_stream_duration() {
+        assert_eq!(cover_container_duration(Some(10.0), 10_000_000), Some(10.0));
+        assert_eq!(cover_container_duration(Some(10.0), 9_990_000), Some(10.0));
+    }
+
+    #[test]
+    fn an_unknown_side_falls_back_to_the_other() {
+        assert_eq!(cover_container_duration(None, 5_000_000), Some(5.0));
+        assert_eq!(cover_container_duration(Some(5.0), i64::MIN), Some(5.0));
+        assert_eq!(cover_container_duration(None, i64::MIN), None);
+    }
 
     /// La cadence de lecture, en une phrase : à 24 fps, une seconde réelle doit adopter 24
     /// frames et pas une de plus. Le bug d'origine (un pas fixe de 1/60 s, une frame par

@@ -282,6 +282,8 @@ pub struct SceneEffects {
     pub blur: f32,
     /// 0..1 force de l'ombre.
     pub shadow: f32,
+    #[serde(default)]
+    pub webcam_shadow: Option<f32>,
     /// Slider Roundness, en FRACTION du petit côté du cadre de sortie.
     ///
     /// Toute longueur qui traverse ce contrat est une fraction, jamais un nombre de pixels, et
@@ -664,6 +666,34 @@ pub struct SceneShaderEffect {
     /// Les valeurs, déjà normalisées par l'app : un nombre, ou 2 ou 4 floats.
     #[serde(default)]
     pub values: std::collections::HashMap<String, ShaderParamValue>,
+    /// Les paramètres animés : nom → images clés triées par `at_sec`. Une piste remplace la valeur
+    /// de `values` ; absente (le cas courant), le paramètre garde sa valeur fixe.
+    #[serde(default)]
+    pub animate: std::collections::HashMap<String, Vec<ShaderKeyframe>>,
+    /// Le fichier de l'image que lit `image()` (PNG ou JPEG). Absent, le cas courant : l'effet
+    /// n'a ni `image()` ni son binding, et compile comme avant que les images existent.
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
+/// Une image clé d'un paramètre animé. `at_sec` est compté depuis le début de la pilule, sur
+/// l'horloge de `ctx.region.z`. La courbe va de cette image clé à la suivante : linéaire par
+/// défaut, `bezier` (x1, y1, x2, y2), `spring` (le rebond, 0 à 0,9) ou `hold` (palier).
+///
+/// Des champs optionnels plutôt qu'une enum, pour la même raison que `SceneAnnotation::space` :
+/// une forme de courbe inconnue d'un binaire plus ancien retombe sur le linéaire au lieu de faire
+/// échouer toute la scène.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderKeyframe {
+    pub at_sec: f32,
+    pub value: ShaderParamValue,
+    #[serde(default)]
+    pub bezier: Option<[f32; 4]>,
+    #[serde(default)]
+    pub spring: Option<f32>,
+    #[serde(default)]
+    pub hold: bool,
 }
 
 fn default_contract() -> u32 {
@@ -953,6 +983,11 @@ pub struct Scene {
     /// Crop écran par clip, dans le même ordre que `clips` (`cropByClip` côté TS).
     #[serde(default)]
     pub crop_by_clip: Vec<Option<SceneCrop>>,
+    /// Half turn of each clip's main picture, same order as `clips` (`rotationByClip` on
+    /// the TS side). Values are 0 or 180; any other u16 is treated as upright. Absent in every
+    /// scene written before it.
+    #[serde(default)]
+    pub rotation_by_clip: Vec<u16>,
     /// Effet d'arrière-plan de la webcam. Absent = aucun effet.
     #[serde(default)]
     pub webcam_effect: Option<SceneWebcamEffect>,
@@ -973,6 +1008,11 @@ impl Scene {
     /// Parse le JSON produit par `buildSceneDescription` (TS).
     pub fn from_json(json: &str) -> anyhow::Result<Scene> {
         Ok(serde_json::from_str(json)?)
+    }
+
+    /// Whether the clip being composed is turned by 180°.
+    pub fn screen_turned(&self) -> bool {
+        self.rotation_by_clip.get(self.active_clip_index) == Some(&180)
     }
 
     /// Copie de scène limitée aux régions du clip actif. `clipIndex` est l'identité fiable
@@ -1379,6 +1419,25 @@ mod annotation_tests {
             filtered.annotations.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             vec!["keep", "under-trim"]
         );
+    }
+
+    #[test]
+    fn rotation_by_clip_defaults_empty_and_reads_the_active_clip() {
+        let scene = Scene::from_json(&scene_json("[]")).expect("parse");
+        assert!(scene.rotation_by_clip.is_empty());
+        assert!(!scene.screen_turned());
+        let mut turned = scene.clone();
+        turned.rotation_by_clip = vec![0, 180];
+        assert!(!turned.for_clip_window(0, 0.0, 1.0).screen_turned());
+        assert!(turned.for_clip_window(1, 0.0, 1.0).screen_turned());
+        // Only a half turn counts; anything else stays upright.
+        turned.rotation_by_clip = vec![90];
+        assert!(!turned.for_clip_window(0, 0.0, 1.0).screen_turned());
+        // The field arrives from the app as `rotationByClip`.
+        let json = scene_json("[]").replace(r#""cropByClip":[]"#, r#""cropByClip":[],"rotationByClip":[180]"#);
+        let parsed = Scene::from_json(&json).expect("parse rotationByClip");
+        assert_eq!(parsed.rotation_by_clip, vec![180]);
+        assert!(parsed.screen_turned());
     }
 
     #[test]
